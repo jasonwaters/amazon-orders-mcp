@@ -286,6 +286,9 @@ def create_server(saved_session: Optional[SavedSession] = None,
         server.custom_route("/session", methods=["POST"], include_in_schema=False)(
             _make_session_upload_handler(session, oauth_provider)
         )
+        server.custom_route("/session/status", methods=["GET"], include_in_schema=False)(
+            _make_session_status_handler(session, oauth_provider)
+        )
 
     async def run(call: Callable[[AmazonSession], T],
                   site: Optional[str],
@@ -972,6 +975,22 @@ def _make_session_upload_handler(
         return JSONResponse(result)
 
     return upload_session
+
+
+def _make_session_status_handler(
+        saved_session: SavedSession,
+        oauth_provider: OwnerOAuthProvider
+) -> Callable[[Request], Any]:
+    async def session_status(request: Request) -> Response:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if scheme.lower() != "bearer" or not hmac.compare_digest(
+                token.strip().encode("utf-8"), oauth_provider._secret
+        ):
+            return JSONResponse({"error": "unauthorized"}, status_code=401)
+        names = await anyio.to_thread.run_sync(saved_session.accounts)
+        return JSONResponse({"accounts": [{"account": name} for name in names]})
+
+    return session_status
 
 
 def _session_status(session: SavedSession,
