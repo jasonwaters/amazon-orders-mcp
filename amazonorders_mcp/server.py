@@ -13,7 +13,7 @@ from urllib.parse import quote
 
 import anyio
 import uvicorn
-from amazonauth.util import has_display, write_private_file
+from amazonauth.util import has_display, make_private_dirs, write_private_file
 from amazonorders.conf import AmazonOrdersConfig
 from amazonorders.entity.invoice import Invoice
 from amazonorders.entity.order import Order
@@ -908,6 +908,59 @@ async def _health(request: Request) -> Response:
     return PlainTextResponse("ok")
 
 
+def _read_cookie_jar(path: str) -> Optional[str]:
+    if not os.path.exists(path):
+        return None
+    with open(path, "r", encoding="utf-8") as cookie_file:
+        return cookie_file.read()
+
+
+def _restore_cookie_jar(path: str, previous_content: Optional[str]) -> None:
+    if previous_content is None:
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            pass
+    else:
+        write_private_file(path, previous_content)
+
+
+def _build_cookie_list(raw_cookies: Dict[str, Any], domain: str) -> List[Dict[str, Any]]:
+    cookie_list = [
+        {
+            "domain": domain,
+            "expires": None,
+            "name": str(name),
+            "path": "/",
+            "secure": True,
+            "value": str(value),
+        }
+        for name, value in raw_cookies.items()
+        if str(name).strip()
+    ]
+    if not cookie_list:
+        raise AmazonOrdersError("cookies object is required")
+    return cookie_list
+
+
+def _verify_or_rollback(
+        site_session: Any,
+        cookie_jar_path: str,
+        previous_cookies: Optional[str]
+) -> bool:
+    try:
+        verified = bool(
+            site_session.run_with_session(partial(AmazonSession.check_session, verify=True))
+        )
+        if not verified:
+            raise AmazonOrdersAuthError("Amazon refused the uploaded session.")
+        return verified
+    except Exception:
+        _restore_cookie_jar(cookie_jar_path, previous_cookies)
+        site_session.reset()
+        raise
+
+
 def _make_session_upload_handler(
         saved_session: SavedSession,
         oauth_provider: OwnerOAuthProvider
@@ -938,27 +991,15 @@ def _make_session_upload_handler(
             resolved_account = saved_session.account(account_arg)
             site = saved_session.site(None)
             site_session = saved_session._site_session(site, resolved_account)
-            domain = f".{site}"
-            cookie_list = [
-                {
-                    "domain": domain,
-                    "expires": None,
-                    "name": str(name),
-                    "path": "/",
-                    "secure": True,
-                    "value": str(value),
-                }
-                for name, value in raw_cookies.items()
-                if str(name).strip()
-            ]
+            cookie_list = _build_cookie_list(raw_cookies, f".{site}")
+
             with site_session.lock:
-                write_private_file(site_session.config.cookie_jar_path, json.dumps(cookie_list, indent=2))
-                site_session._loaded_cookie_jar_mtime = None
-                verified = False
-                if verify:
-                    verified = bool(site_session.run(partial(AmazonSession.check_session, verify=True)))
-                    if not verified:
-                        raise AmazonOrdersAuthError("Amazon refused the uploaded session.")
+                cookie_jar_path = site_session.config.cookie_jar_path
+                previous_cookies = _read_cookie_jar(cookie_jar_path)
+                make_private_dirs(os.path.dirname(cookie_jar_path))
+                write_private_file(cookie_jar_path, json.dumps(cookie_list, indent=2))
+                site_session.reset()
+                verified = _verify_or_rollback(site_session, cookie_jar_path, previous_cookies) if verify else False
             return {
                 "account": resolved_account,
                 "cookie_count": len(cookie_list),
